@@ -1,0 +1,149 @@
+diff -ruN a/deps/defines.gypi b/deps/defines.gypi
+--- a/deps/defines.gypi	1985-10-26 03:15:00.000000000 -0500
++++ b/deps/defines.gypi	2026-11-28 19:45:29.989695125 -0500
+@@ -16,7 +16,8 @@
+     'SQLITE_DEFAULT_WAL_SYNCHRONOUS=1',
+     'SQLITE_DQS=0',
+     'SQLITE_ENABLE_COLUMN_METADATA',
+-    'SQLITE_ENABLE_DBSTAT_VTAB',
++    'SQLITE_ENABLE_DBSTAT_VTAB',
++    'SQLITE_ENABLE_BYTECODE_VTAB',
+     'SQLITE_ENABLE_DESERIALIZE',
+     'SQLITE_ENABLE_FTS3',
+     'SQLITE_ENABLE_FTS3_PARENTHESIS',
+diff -ruN a/src/better_sqlite3.cpp b/src/better_sqlite3.cpp
+--- a/src/better_sqlite3.cpp	1985-10-26 03:15:00.000000000 -0500
++++ b/src/better_sqlite3.cpp	2026-11-28 19:45:29.990452850 -0500
+@@ -57,7 +57,11 @@
+ 
+ 	// Initialize addon instance.
+ 	Addon* addon = new Addon(isolate);
++#if defined(V8_MAJOR_VERSION) && V8_MAJOR_VERSION >= 15
++	v8::Local<v8::External> data = v8::External::New(isolate, addon, v8::kExternalPointerTypeTagDefault);
++#else
+ 	v8::Local<v8::External> data = v8::External::New(isolate, addon);
++#endif
+ 	node::AddEnvironmentCleanupHook(isolate, Addon::Cleanup, addon);
+ 
+ 	// Create and export native-backed classes and functions.
+diff -ruN a/src/objects/database.cpp b/src/objects/database.cpp
+--- a/src/objects/database.cpp	1985-10-26 03:15:00.000000000 -0500
++++ b/src/objects/database.cpp	2026-11-28 19:45:29.991157284 -0500
+@@ -28,7 +28,8 @@
+ 	addon(addon),
+ 	logger(isolate, logger),
+ 	stmts(),
+-	backups() {
++	backups(),
++	isolate(isolate) {
+ 	assert(db_handle != NULL);
+ 	addon->dbs.insert(this);
+ }
+@@ -138,6 +139,7 @@
+ 	SetPrototypeMethod(isolate, data, t, "close", JS_close);
+ 	SetPrototypeMethod(isolate, data, t, "defaultSafeIntegers", JS_defaultSafeIntegers);
+ 	SetPrototypeMethod(isolate, data, t, "unsafeMode", JS_unsafeMode);
++	SetPrototypeMethod(isolate, data, t, "updateHook", JS_updateHook);
+ 	SetPrototypeGetter(isolate, data, t, "open", JS_open);
+ 	SetPrototypeGetter(isolate, data, t, "inTransaction", JS_inTransaction);
+ 	return t->GetFunction(OnlyContext).ToLocalChecked();
+@@ -447,6 +449,37 @@
+ 	sqlite3_db_config(db->db_handle, SQLITE_DBCONFIG_DEFENSIVE, static_cast<int>(!db->unsafe_mode), NULL);
+ }
+ 
++void Database::xUpdateHook(void* arg, int op, const char* dbName, const char* tableName, sqlite3_int64 rowid) {
++	(void)rowid;
++	Database* db = static_cast<Database*>(arg);
++	if (db->update_hook.IsEmpty()) return;
++	v8::Isolate* isolate = db->isolate;
++	v8::HandleScope scope(isolate);
++	v8::Local<v8::Value> args[3] = {
++		v8::Number::New(isolate, op),
++		StringFromUtf8(isolate, dbName ? dbName : "", -1),
++		StringFromUtf8(isolate, tableName ? tableName : "", -1)
++	};
++	v8::MaybeLocal<v8::Value> result = db->update_hook.Get(isolate)
++		->Call(isolate->GetCurrentContext(), v8::Undefined(isolate), 3, args);
++	if (result.IsEmpty()) {
++		db->GetState()->was_js_error = true;
++	}
++}
++
++NODE_METHOD(Database::JS_updateHook) {
++	Database* db = Unwrap<Database>(info.This());
++	REQUIRE_DATABASE_OPEN(db);
++	if (info.Length() == 0 || info[0]->IsNullOrUndefined()) {
++		db->update_hook.Reset();
++		sqlite3_update_hook(db->db_handle, NULL, NULL);
++		return;
++	}
++	REQUIRE_ARGUMENT_FUNCTION(first, v8::Local<v8::Function> fn);
++	db->update_hook.Reset(db->isolate, fn);
++	sqlite3_update_hook(db->db_handle, xUpdateHook, db);
++}
++
+ NODE_GETTER(Database::JS_open) {
+ 	info.GetReturnValue().Set(Unwrap<Database>(PROPERTY_HOLDER(info))->open);
+ }
+diff -ruN a/src/objects/database.hpp b/src/objects/database.hpp
+--- a/src/objects/database.hpp	1985-10-26 03:15:00.000000000 -0500
++++ b/src/objects/database.hpp	2026-11-28 19:45:29.991950418 -0500
+@@ -81,9 +81,12 @@
+ 	static NODE_METHOD(JS_close);
+ 	static NODE_METHOD(JS_defaultSafeIntegers);
+ 	static NODE_METHOD(JS_unsafeMode);
++	static NODE_METHOD(JS_updateHook);
+ 	static NODE_GETTER(JS_open);
+ 	static NODE_GETTER(JS_inTransaction);
+ 
++	static void xUpdateHook(void* arg, int op, const char* dbName, const char* tableName, sqlite3_int64 rowid);
++
+ 	static bool Deserialize(v8::Local<v8::Object> buffer, Addon* addon, sqlite3* db_handle, bool readonly);
+ 	static void FreeSerialization(char* data, void* _);
+ 
+@@ -102,4 +105,6 @@
+ 	const v8::Global<v8::Value> logger;
+ 	std::set<Statement*, CompareStatement> stmts;
+ 	std::set<Backup*, CompareBackup> backups;
++	v8::Isolate* const isolate;
++	v8::Global<v8::Function> update_hook;
+ };
+diff -ruN a/src/util/macros.cpp b/src/util/macros.cpp
+--- a/src/util/macros.cpp	1985-10-26 03:15:00.000000000 -0500
++++ b/src/util/macros.cpp	2026-11-28 19:45:29.992674548 -0500
+@@ -4,7 +4,10 @@
+ #define NODE_GETTER(name) void name(v8::Local<v8::Name> _, const v8::PropertyCallbackInfo<v8::Value>& info)
+ #define INIT(name) v8::Local<v8::Function> name(v8::Isolate* isolate, v8::Local<v8::External> data)
+ 
+-#if defined(V8_MAJOR_VERSION) && V8_MAJOR_VERSION >= 13
++#if defined(V8_MAJOR_VERSION) && V8_MAJOR_VERSION >= 15
++// V8 15 removed GetPrototypeV2(); GetPrototype() is the API again.
++#define GET_PROTOTYPE(obj) ((obj)->GetPrototype())
++#elif defined(V8_MAJOR_VERSION) && V8_MAJOR_VERSION >= 13
+ // v8::Object::GetPrototype has been deprecated. See http://crbug.com/333672197
+ #define GET_PROTOTYPE(obj) ((obj)->GetPrototypeV2())
+ #else
+@@ -18,7 +21,10 @@
+ //   V8_INLINE Local<Object> Holder() const;
+ //   V8_DEPRECATE_SOON("Use Holder().")
+ //   V8_INLINE Local<Object> HolderV2() const;
+-#if defined(V8_MAJOR_VERSION) && V8_MAJOR_VERSION >= 13
++#if defined(V8_MAJOR_VERSION) && V8_MAJOR_VERSION >= 15
++// V8 15 removed HolderV2(); Holder() is the API again.
++#define PROPERTY_HOLDER(info) (info).Holder()
++#elif defined(V8_MAJOR_VERSION) && V8_MAJOR_VERSION >= 13
+ #define PROPERTY_HOLDER(info) (info).HolderV2()
+ #else
+ #define PROPERTY_HOLDER(info) (info).This()
+@@ -27,7 +33,11 @@
+ #define EasyIsolate v8::Isolate* isolate = v8::Isolate::GetCurrent()
+ #define OnlyIsolate info.GetIsolate()
+ #define OnlyContext isolate->GetCurrentContext()
++#if defined(V8_MAJOR_VERSION) && V8_MAJOR_VERSION >= 15
++#define OnlyAddon static_cast<Addon*>(info.Data().As<v8::External>()->Value(v8::kExternalPointerTypeTagDefault))
++#else
+ #define OnlyAddon static_cast<Addon*>(info.Data().As<v8::External>()->Value())
++#endif
+ #define UseIsolate v8::Isolate* isolate = OnlyIsolate
+ #define UseContext v8::Local<v8::Context> ctx = OnlyContext
+ #define UseAddon Addon* addon = OnlyAddon

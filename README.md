@@ -46,7 +46,7 @@ Needs `g++` 11+, `node`, `npm`, `python3`, `curl`, `make`, and a modern `7zz` (L
 
 Bar-widget extras (Arch packages): `python-secretstorage` `python-cryptography`. linux-arm64 also needs `libx11` to compile `electron-click-drag-plugin`. The installer verifies SHA-256 of 7zz and Electron before running them and runs as the current user.
 
-Tested on Pop!_OS (Granola 7.452.1, Electron 42.7.0) and Arch Linux ARM / Omarchy on Apple Silicon (Granola 7.576.0, Electron 44.0.0).
+Tested on Pop!_OS (Granola 7.452.1, Electron 42.7.0), Arch Linux ARM / Omarchy on Apple Silicon (Granola 7.576.0, Electron 44.0.0), and Arch Linux x86-64 / Omarchy (Granola 7.853.5, Electron 45.2.3).
 
 Set `INSTALL_DIR=` to install somewhere other than `~/Applications/granola`.
 
@@ -73,7 +73,7 @@ If you would rather not run the script, the conversion takes six steps:
 3. Unzip the Linux runtime into your install folder and delete `resources/default_app.asar`.
 4. Copy `app.asar`, `app.asar.unpacked`, and `icons/` from the bundle into the runtime's `resources/`. Skip every Mac binary, since they all sit behind `darwin` checks.
 5. Patch the platform string inside `app.asar` so it reports `Windows`. Granola's API returns a 500 error for `platform=linux`, so sign-in fails without this.
-6. Rebuild `better-sqlite3-multiple-ciphers` from the C++ source inside `app.asar.unpacked` using g++ 11 or newer. Granola's version adds an `updateHook()` that no public build has.
+6. Rebuild `better-sqlite3-multiple-ciphers` with g++ 11 or newer. Granola's fork adds an `updateHook()` and compiles SQLite with `SQLITE_ENABLE_BYTECODE_VTAB` (the `tables_used` virtual table behind its live queries). Neither exists in a public build. Granola 7.853.5 stopped bundling the C++ sources, so the script fetches the matching upstream release and applies `vendor/better-sqlite3-multiple-ciphers/granola-<version>.patch`.
 
 On linux-arm64 the script also compiles `electron-click-drag-plugin` (no upstream prebuild). Four of those steps fail with errors that do not point at the real cause. `granola-linux.sh` has the exact commands, with comments explaining each one.
 

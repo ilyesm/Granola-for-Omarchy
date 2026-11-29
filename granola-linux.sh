@@ -92,7 +92,7 @@ if [[ ! -f "$ZIP" ]]; then
   info "downloading $URL"
   curl -fL --progress-bar -o "$ZIP.part" "$URL" || die "download failed"
   curl -fsSL -o "$WORK/SHASUMS256.txt" "$SUMS" || die "could not download Electron checksums"
-  expect="$(awk -v f="electron-v${EL_VER}-linux-${EL_ARCH}.zip" '$2==f {print $1}' "$WORK/SHASUMS256.txt")"
+  expect="$(awk -v f="electron-v${EL_VER}-linux-${EL_ARCH}.zip" '{ n=$2; sub(/^\*/,"",n); if (n==f) print $1 }' "$WORK/SHASUMS256.txt")"
   [[ -n "$expect" ]] || die "no checksum in SHASUMS256.txt for linux-$EL_ARCH"
   echo "$expect  $ZIP.part" | sha256sum -c --status \
     || die "Electron checksum mismatch; refusing to run an unverified binary"
@@ -150,21 +150,38 @@ PYEOF
 
 step "Rebuilding better-sqlite3-multiple-ciphers for Linux"
 
-# Granola ships a *patched* fork of better-sqlite3-multiple-ciphers: it adds an
-# updateHook() method that the renderer's cache layer calls on startup. Upstream
-# npm builds do not have it, so dropping in a stock prebuilt binary gets you a
-# window that dies with "r.updateHook is not a function".
+# Granola ships a *patched* fork of better-sqlite3-multiple-ciphers. It adds:
+#   - Database#updateHook(), which the renderer cache layer calls on startup
+#     ("r.updateHook is not a function" without it), and
+#   - SQLITE_ENABLE_BYTECODE_VTAB, which registers the `tables_used` virtual
+#     table used by the live-query layer ("no such table: tables_used" without
+#     it, which leaves the window stuck on "Something went wrong").
 #
-# Their full C++ source is inside app.asar.unpacked, so build *that*. Only
-# binding.gyp is missing from the bundle; take it from the matching npm release.
+# Granola used to bundle the patched C++ sources in app.asar.unpacked; 7.853.5
+# no longer does. So fetch the matching upstream release and apply the patch in
+# vendor/. Patches are version-pinned: if Granola bumps the dependency and no
+# patch matches, fail loudly instead of shipping a module that breaks the app.
 BS3="$INSTALL_DIR/resources/app.asar.unpacked/node_modules/better-sqlite3-multiple-ciphers"
 BS3_VER="$(node -p "require('$BS3/package.json').version")"
-info "building Granola's fork of v$BS3_VER from source"
+BS3_PATCH="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/vendor/better-sqlite3-multiple-ciphers/granola-$BS3_VER.patch"
+info "rebuilding Granola's fork of v$BS3_VER"
 
-cp -r "$BS3" "$WORK/bs3"
-( cd "$WORK" && npm pack "better-sqlite3-multiple-ciphers@$BS3_VER" --silent >/dev/null \
-    && tar xzf better-sqlite3-multiple-ciphers-*.tgz ) || die "could not fetch binding.gyp from npm"
-cp "$WORK/package/binding.gyp" "$WORK/bs3/"
+if [[ -f "$BS3_PATCH" ]]; then
+  ( cd "$WORK" && npm pack "better-sqlite3-multiple-ciphers@$BS3_VER" --silent >/dev/null \
+      && tar xzf better-sqlite3-multiple-ciphers-*.tgz ) \
+    || die "could not fetch better-sqlite3-multiple-ciphers@$BS3_VER from npm"
+  mv "$WORK/package" "$WORK/bs3"
+  patch -p1 -d "$WORK/bs3" < "$BS3_PATCH" >/dev/null \
+    || die "vendor patch did not apply to better-sqlite3-multiple-ciphers@$BS3_VER"
+  info "applied $(basename "$BS3_PATCH")"
+elif [[ -d "$BS3/src" && -f "$BS3/deps/sqlite3/sqlite3.c" ]]; then
+  # Older Granola builds bundled the patched source; build it directly.
+  cp -r "$BS3" "$WORK/bs3"
+  info "using the patched source shipped in the app payload"
+else
+  die "no Granola patch for better-sqlite3-multiple-ciphers@$BS3_VER;" \
+      "add vendor/better-sqlite3-multiple-ciphers/granola-$BS3_VER.patch"
+fi
 
 ( cd "$WORK/bs3" && CC="$CC" CXX="$CXX" npx --yes node-gyp rebuild --release \
     --runtime=electron --target="$EL_VER" --arch="$NODE_ARCH" \
@@ -344,9 +361,11 @@ ELECTRON_RUN_AS_NODE=1 NODE_PATH="$INSTALL_DIR/resources/app.asar/node_modules" 
     db.prepare('INSERT INTO t VALUES (1)').run();
     if (db.prepare('SELECT count(*) c FROM t').get().c !== 1) throw new Error('insert failed');
     if (!fired) throw new Error('updateHook did not fire');
+    const used = db.prepare('SELECT name, type, wr FROM tables_used(?)').all('INSERT INTO t VALUES (2)');
+    if (!used.some(r => r.name === 't')) throw new Error('tables_used virtual table is missing');
     db.close();
   " || die "smoke test failed, the app would not start"
-info "encrypted database + updateHook both work"
+info "encrypted database, updateHook and tables_used all work"
 
 printf '\n\033[32m✓ Granola %s is installed.\033[0m\n' "$APP_VER"
 printf '  Launch it from your application menu, or run:\n    %s\n\n' "$INSTALL_DIR/granola.sh"
