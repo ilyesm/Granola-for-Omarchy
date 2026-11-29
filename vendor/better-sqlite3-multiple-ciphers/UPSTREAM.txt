@@ -1,0 +1,32 @@
+better-sqlite3-multiple-ciphers
+===============================
+
+Granola ships a patched fork of better-sqlite3-multiple-ciphers. The patches
+here reproduce that fork on top of the matching upstream npm release, because
+Granola 7.853.5 stopped bundling the C++ sources in app.asar.unpacked.
+
+Upstream: https://github.com/m4heshd/better-sqlite3-multiple-ciphers
+Version:  12.9.0 (see granola-<version>.patch; one patch per upstream release)
+
+What granola-12.9.0.patch adds
+------------------------------
+1. Database#updateHook(fn) - a JS-visible update hook backed by
+   sqlite3_update_hook(). Granola's renderer cache layer installs it and
+   throws "r.updateHook is not a function" without it.
+
+2. SQLITE_ENABLE_BYTECODE_VTAB - registers the built-in `tables_used` virtual
+   table. Granola's live-query layer runs
+     SELECT ... FROM tables_used(?)
+   and fails with "no such table: tables_used" when SQLite is built without
+   this define.
+
+3. V8 15 API fixes - Electron 45 ships V8 15, which removed GetPrototypeV2(),
+   HolderV2(), and the 2-argument v8::External::New()/Value(). The patch is
+   version-guarded so it still compiles against older V8.
+
+Regenerating
+------------
+If Granola bumps better-sqlite3-multiple-ciphers, add a new
+granola-<new-version>.patch produced by diffing the upstream npm tarball
+against the patched tree. The installer refuses to build when no patch
+matches the bundled version, instead of silently shipping a broken module.
