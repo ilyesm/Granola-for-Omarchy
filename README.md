@@ -73,7 +73,7 @@ If you would rather not run the script, the conversion takes six steps:
 3. Unzip the Linux runtime into your install folder and delete `resources/default_app.asar`.
 4. Copy `app.asar`, `app.asar.unpacked`, and `icons/` from the bundle into the runtime's `resources/`. Skip every Mac binary, since they all sit behind `darwin` checks.
 5. Patch the platform string inside `app.asar` so it reports `Windows`. Granola's API returns a 500 error for `platform=linux`, so sign-in fails without this.
-6. Rebuild `better-sqlite3-multiple-ciphers` from the C++ source inside `app.asar.unpacked` using g++ 11 or newer. Granola's version adds an `updateHook()` that no public build has.
+6. Rebuild `better-sqlite3-multiple-ciphers` with g++ 11 or newer. Granola's fork adds an `updateHook()` and compiles SQLite with `SQLITE_ENABLE_BYTECODE_VTAB` (the `tables_used()` table behind its live queries); no public build has either. Older Granola builds bundle the fork's C++ source in `app.asar.unpacked`; newer ones (module v13+) ship only a macOS binary, so the script fetches the matching upstream npm release and re-applies both changes with `scripts/patch_bs3.py`.
 
 On linux-arm64 the script also compiles `electron-click-drag-plugin` (no upstream prebuild). Four of those steps fail with errors that do not point at the real cause. `granola-linux.sh` has the exact commands, with comments explaining each one.
 

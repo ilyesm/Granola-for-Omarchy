@@ -92,7 +92,7 @@ if [[ ! -f "$ZIP" ]]; then
   info "downloading $URL"
   curl -fL --progress-bar -o "$ZIP.part" "$URL" || die "download failed"
   curl -fsSL -o "$WORK/SHASUMS256.txt" "$SUMS" || die "could not download Electron checksums"
-  expect="$(awk -v f="electron-v${EL_VER}-linux-${EL_ARCH}.zip" '$2==f {print $1}' "$WORK/SHASUMS256.txt")"
+  expect="$(awk -v f="electron-v${EL_VER}-linux-${EL_ARCH}.zip" '{n=$2; sub(/^\*/, "", n)} n==f {print $1}' "$WORK/SHASUMS256.txt")"
   [[ -n "$expect" ]] || die "no checksum in SHASUMS256.txt for linux-$EL_ARCH"
   echo "$expect  $ZIP.part" | sha256sum -c --status \
     || die "Electron checksum mismatch; refusing to run an unverified binary"
@@ -159,16 +159,34 @@ step "Rebuilding better-sqlite3-multiple-ciphers for Linux"
 # binding.gyp is missing from the bundle; take it from the matching npm release.
 BS3="$INSTALL_DIR/resources/app.asar.unpacked/node_modules/better-sqlite3-multiple-ciphers"
 BS3_VER="$(node -p "require('$BS3/package.json').version")"
-info "building Granola's fork of v$BS3_VER from source"
 
-cp -r "$BS3" "$WORK/bs3"
 ( cd "$WORK" && npm pack "better-sqlite3-multiple-ciphers@$BS3_VER" --silent >/dev/null \
-    && tar xzf better-sqlite3-multiple-ciphers-*.tgz ) || die "could not fetch binding.gyp from npm"
-cp "$WORK/package/binding.gyp" "$WORK/bs3/"
+    && tar xzf better-sqlite3-multiple-ciphers-*.tgz ) || die "could not fetch v$BS3_VER from npm"
+
+if [[ -d "$BS3/src" ]]; then
+  info "building Granola's fork of v$BS3_VER from source"
+  cp -r "$BS3" "$WORK/bs3"
+  cp "$WORK/package/binding.gyp" "$WORK/bs3/"
+  [[ -d "$WORK/bs3/deps" ]] || cp -r "$WORK/package/deps" "$WORK/bs3/"
+else
+  # Newer Granola builds (module v13+) ship only a macOS binary, no source.
+  # Rebuild upstream's matching release with Granola's patches re-applied.
+  info "Granola ships no source for v$BS3_VER; patching the upstream release"
+  cp -r "$WORK/package" "$WORK/bs3"
+  rm -rf "$WORK/bs3/prebuilds"   # stock prebuilds lack updateHook()
+  python3 "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/scripts/patch_bs3.py" "$WORK/bs3" \
+    || die "could not patch better-sqlite3-multiple-ciphers v$BS3_VER"
+fi
+
+# N-API releases include headers from node-addon-api at configure time.
+if node -e "process.exit(require('$WORK/bs3/package.json').dependencies?.['node-addon-api'] ? 0 : 1)"; then
+  ( cd "$WORK/bs3" && npm install --no-audit --no-fund --no-save --omit=dev --ignore-scripts node-addon-api >/dev/null ) \
+    || die "could not install node-addon-api"
+fi
 
 ( cd "$WORK/bs3" && CC="$CC" CXX="$CXX" npx --yes node-gyp rebuild --release \
     --runtime=electron --target="$EL_VER" --arch="$NODE_ARCH" \
-    --dist-url=https://electronjs.org/headers ) >"$WORK/build.log" 2>&1 \
+    --dist-url=https://electronjs.org/headers --force_build=1 ) >"$WORK/build.log" 2>&1 \
   || { tail -30 "$WORK/build.log"; die "native build failed (full log: $WORK/build.log)"; }
 
 cp "$WORK/bs3/build/Release/better_sqlite3.node" \
@@ -344,9 +362,13 @@ ELECTRON_RUN_AS_NODE=1 NODE_PATH="$INSTALL_DIR/resources/app.asar/node_modules" 
     db.prepare('INSERT INTO t VALUES (1)').run();
     if (db.prepare('SELECT count(*) c FROM t').get().c !== 1) throw new Error('insert failed');
     if (!fired) throw new Error('updateHook did not fire');
+    // SQLITE_ENABLE_BYTECODE_VTAB: Granola's live queries read tables_used().
+    db.exec('CREATE INDEX t_a ON t(a)');
+    const used = db.prepare('SELECT name FROM tables_used(?)').all('INSERT INTO t VALUES (2)');
+    if (!used.some(r => r.name === 't')) throw new Error('tables_used() is missing');
     db.close();
   " || die "smoke test failed, the app would not start"
-info "encrypted database + updateHook both work"
+info "encrypted database, updateHook and tables_used all work"
 
 printf '\n\033[32m✓ Granola %s is installed.\033[0m\n' "$APP_VER"
 printf '  Launch it from your application menu, or run:\n    %s\n\n' "$INSTALL_DIR/granola.sh"
