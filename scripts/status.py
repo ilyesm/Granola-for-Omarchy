@@ -541,10 +541,22 @@ def install_app() -> dict:
         status["ok"] = False
         status["lastError"] = "Installer script is missing"
         return status
+    # Keep the window open afterwards so a failed build's error stays readable.
+    inner = [
+        "bash", "-c",
+        '"$0"; rc=$?; echo; '
+        'if [ "$rc" -eq 0 ]; then echo "Installer finished."; '
+        'else echo "Installer failed (exit $rc)."; fi; '
+        'read -rp "Press Enter to close..." _',
+        str(script),
+    ]
+    # Must detach stdio (run() does): the bar closes this script's pipes as
+    # soon as it exits, and the terminal's first stderr write (foot always
+    # warns on startup) would then die of SIGPIPE before the installer runs.
     try:
-        subprocess.Popen(["xdg-terminal-exec", str(script)], start_new_session=True)
+        run(["xdg-terminal-exec", *inner])
     except OSError:
-        run(["ghostty", "-e", str(script)])
+        run(["ghostty", "-e", *inner])
     status = collect()
     status["statusText"] = "Installer launched"
     return status
